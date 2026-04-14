@@ -49,7 +49,7 @@ class DentalCase:
             faces=np.asarray(mesh_data.faces, dtype=np.int32),
             labels=np.asarray(annotation_data.labels, dtype=np.int32),
             instances=np.asarray(annotation_data.instances, dtype=np.int32),
-            visible_labels=set(FDI_LABELS),
+            visible_labels={0, *FDI_LABELS},
         )
 
     @property
@@ -117,4 +117,4 @@ class DentalCase:
 
     def reset_visibility(self) -> None:
         self.hidden_labels.clear()
-        self.visible_labels = set(FDI_LABELS)
+        self.visible_labels = {0, *FDI_LABELS}

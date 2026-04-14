@@ -299,6 +299,23 @@ def _shortest_path_vertices(
         np.linalg.norm(mesh_index.points - end_point[None, :], axis=1),
     )
 
+    def _normalize_vector(vector: np.ndarray) -> np.ndarray:
+        normalized = np.asarray(vector, dtype=np.float64)
+        length = float(np.linalg.norm(normalized))
+        if length <= 1e-12:
+            return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return normalized / length
+
+    start_normal = _normalize_vector(mesh_index.vertex_normals[start])
+    end_normal = _normalize_vector(mesh_index.vertex_normals[end])
+    reference_normal = _normalize_vector(start_normal + end_normal)
+    vertex_normal_alignment = np.clip(
+        np.einsum("ij,j->i", mesh_index.vertex_normals, reference_normal),
+        -1.0,
+        1.0,
+    )
+    same_side_mask = vertex_normal_alignment >= 0.10
+
     def _reconstruct_path(parent: Dict[int, int]) -> np.ndarray:
         path: List[int] = [end]
         cursor = end
@@ -308,22 +325,11 @@ def _shortest_path_vertices(
         path.reverse()
         return np.asarray(path, dtype=np.int32)
 
-    leash_candidates = [
-        max(direct_distance * 0.25, local_scale * 4.0),
-        max(direct_distance * 0.45, local_scale * 6.0),
-        max(direct_distance * 0.70, local_scale * 8.0),
-        max(direct_distance * 1.00, local_scale * 12.0),
-    ]
-
-    for leash_radius in leash_candidates:
-        corridor_mask = (
-            (point_distances_to_segment <= leash_radius)
-            | (endpoint_distance <= leash_radius)
-        )
-        search_mask = effective_allowed_mask & corridor_mask
-        search_mask[start] = True
-        search_mask[end] = True
-
+    def _run_dijkstra(
+        search_mask: Optional[np.ndarray],
+        leash_radius: float,
+        soft_outside_penalty: bool,
+    ) -> Optional[np.ndarray]:
         best_distance: Dict[int, float] = {start: 0.0}
         parent: Dict[int, int] = {start: -1}
         heap: List[tuple[float, int]] = [(0.0, start)]
@@ -331,57 +337,68 @@ def _shortest_path_vertices(
         while heap:
             current_distance, current_vertex = heappop(heap)
             if current_vertex == end:
-                break
+                return _reconstruct_path(parent)
             if current_distance > best_distance.get(current_vertex, float("inf")):
                 continue
 
             current_point = mesh_index.points[current_vertex]
             for neighbor in mesh_index.vertex_neighbors[current_vertex]:
                 neighbor = int(neighbor)
-                if not search_mask[neighbor]:
+                if search_mask is not None and not search_mask[neighbor]:
                     continue
 
                 edge_length = float(np.linalg.norm(mesh_index.points[neighbor] - current_point))
-                deviation_penalty = 1.0 + 1.5 * float(point_distances_to_segment[neighbor] / max(leash_radius, 1e-6))
-                new_distance = current_distance + edge_length * deviation_penalty
+                deviation_ratio = float(point_distances_to_segment[neighbor] / max(leash_radius, 1e-6))
+                normal_penalty = max(0.0, 1.0 - float(max(vertex_normal_alignment[neighbor], 0.0)))
+                cost_multiplier = 1.0 + 1.5 * deviation_ratio + 1.2 * normal_penalty
+                if soft_outside_penalty:
+                    if not effective_allowed_mask[neighbor]:
+                        cost_multiplier += 8.0
+                    if not same_side_mask[neighbor]:
+                        cost_multiplier += 4.0
+
+                new_distance = current_distance + edge_length * cost_multiplier
                 if new_distance >= best_distance.get(neighbor, float("inf")):
                     continue
                 best_distance[neighbor] = new_distance
                 parent[neighbor] = current_vertex
                 heappush(heap, (new_distance, neighbor))
 
-        if end in parent:
-            return _reconstruct_path(parent)
+        return None
 
-    best_distance = {start: 0.0}
-    parent = {start: -1}
-    heap: List[tuple[float, int]] = [(0.0, start)]
+    leash_candidates = [
+        max(direct_distance * 0.20, local_scale * 3.0),
+        max(direct_distance * 0.35, local_scale * 4.5),
+        max(direct_distance * 0.55, local_scale * 6.5),
+        max(direct_distance * 0.80, local_scale * 9.0),
+    ]
 
-    while heap:
-        current_distance, current_vertex = heappop(heap)
-        if current_vertex == end:
-            break
-        if current_distance > best_distance.get(current_vertex, float("inf")):
-            continue
+    for leash_radius in leash_candidates:
+        corridor_mask = (
+            (point_distances_to_segment <= leash_radius)
+            | (endpoint_distance <= leash_radius)
+        )
+        search_mask = effective_allowed_mask & corridor_mask & same_side_mask
+        search_mask[start] = True
+        search_mask[end] = True
+        path = _run_dijkstra(search_mask, leash_radius, soft_outside_penalty=False)
+        if path is not None:
+            return path
 
-        current_point = mesh_index.points[current_vertex]
-        for neighbor in mesh_index.vertex_neighbors[current_vertex]:
-            neighbor = int(neighbor)
-            if not effective_allowed_mask[neighbor]:
-                continue
+    relaxed_leash = max(direct_distance * 0.80, local_scale * 9.0)
+    relaxed_mask = effective_allowed_mask & same_side_mask
+    relaxed_mask[start] = True
+    relaxed_mask[end] = True
+    relaxed_path = _run_dijkstra(relaxed_mask, relaxed_leash, soft_outside_penalty=False)
+    if relaxed_path is not None:
+        return relaxed_path
 
-            edge_length = float(np.linalg.norm(mesh_index.points[neighbor] - current_point))
-            new_distance = current_distance + edge_length
-            if new_distance >= best_distance.get(neighbor, float("inf")):
-                continue
-            best_distance[neighbor] = new_distance
-            parent[neighbor] = current_vertex
-            heappush(heap, (new_distance, neighbor))
+    fallback_leash = max(direct_distance, local_scale * 12.0)
+    fallback_path = _run_dijkstra(None, fallback_leash, soft_outside_penalty=True)
+    if fallback_path is not None:
+        return fallback_path
 
-    if end in parent:
-        return _reconstruct_path(parent)
-
-    return np.asarray([start, end], dtype=np.int32)
+    return np.asarray([start], dtype=np.int32)
 
 
 def add_loop_fill_control_vertex(

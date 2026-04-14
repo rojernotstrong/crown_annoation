@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Tuple
@@ -68,10 +69,47 @@ def _extract_faces_from_polydata(polydata: vtk.vtkPolyData) -> np.ndarray:
     return np.asarray(faces, dtype=np.int32)
 
 
+@contextmanager
+def _vtk_warning_suppressed():
+    previous_global_warning_display = None
+    previous_stderr_verbosity = None
+
+    vtk_object = getattr(vtk, "vtkObject", None)
+    if vtk_object is not None and hasattr(vtk_object, "GetGlobalWarningDisplay"):
+        previous_global_warning_display = int(vtk_object.GetGlobalWarningDisplay())
+
+    vtk_logger = getattr(vtk, "vtkLogger", None)
+    if vtk_logger is not None and hasattr(vtk_logger, "GetStderrVerbosity"):
+        previous_stderr_verbosity = vtk_logger.GetStderrVerbosity()
+
+    try:
+        if vtk_logger is not None and hasattr(vtk_logger, "SetStderrVerbosity"):
+            error_level = getattr(vtk_logger, "VERBOSITY_ERROR", None)
+            if error_level is not None:
+                vtk_logger.SetStderrVerbosity(error_level)
+
+        if vtk_object is not None and hasattr(vtk_object, "SetGlobalWarningDisplay"):
+            vtk_object.SetGlobalWarningDisplay(0)
+        elif vtk_object is not None and hasattr(vtk_object, "GlobalWarningDisplayOff"):
+            vtk_object.GlobalWarningDisplayOff()
+
+        yield
+    finally:
+        if vtk_logger is not None and hasattr(vtk_logger, "SetStderrVerbosity") and previous_stderr_verbosity is not None:
+            vtk_logger.SetStderrVerbosity(previous_stderr_verbosity)
+
+        if vtk_object is not None and hasattr(vtk_object, "SetGlobalWarningDisplay") and previous_global_warning_display is not None:
+            vtk_object.SetGlobalWarningDisplay(int(previous_global_warning_display))
+        elif vtk_object is not None and previous_global_warning_display:
+            if hasattr(vtk_object, "GlobalWarningDisplayOn"):
+                vtk_object.GlobalWarningDisplayOn()
+
+
 def load_obj_mesh(obj_path: str) -> ObjMeshData:
     reader = vtk.vtkOBJReader()
     reader.SetFileName(obj_path)
-    reader.Update()
+    with _vtk_warning_suppressed():
+        reader.Update()
 
     triangle_filter = vtk.vtkTriangleFilter()
     triangle_filter.SetInputData(reader.GetOutput())

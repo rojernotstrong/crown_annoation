@@ -75,7 +75,7 @@ class DentalVTKScene:
         self.loop_fill_actor.GetProperty().SetPointSize(8.0)
         self.loop_fill_actor.GetProperty().RenderPointsAsSpheresOn()
         self.loop_fill_actor.VisibilityOff()
-        self.overlay_renderer.AddActor(self.loop_fill_actor)
+        self.renderer.AddActor(self.loop_fill_actor)
 
         self.selection_polydata = vtk.vtkPolyData()
         self.selection_mapper = vtk.vtkPolyDataMapper()
@@ -212,10 +212,11 @@ class DentalVTKScene:
         if len(faces) == 0:
             return polydata
 
+        normalized_visible_labels = {int(label) for label in visible_labels}
         visible_face_mask = []
         for face in faces:
-            face_labels = {int(labels[int(vertex_index)]) for vertex_index in face if int(labels[int(vertex_index)]) != 0}
-            is_visible = not face_labels or face_labels.issubset(visible_labels)
+            face_labels = {int(labels[int(vertex_index)]) for vertex_index in face}
+            is_visible = face_labels.issubset(normalized_visible_labels)
             visible_face_mask.append(is_visible)
 
         visible_faces = faces[np.asarray(visible_face_mask, dtype=bool)]

@@ -219,6 +219,7 @@ class MainWindow(QMainWindow):
             self.btn_loop_fill_mode,
             self.btn_loop_fill_close,
             self.btn_loop_fill_apply,
+            self.btn_loop_fill_undo,
             self.btn_loop_fill_reset,
             self.btn_smooth,
             self.btn_local_smooth,
@@ -266,7 +267,7 @@ class MainWindow(QMainWindow):
         self.fdi_panel.current_label_changed.connect(self.on_fdi_label_selected)
         self.fdi_panel.visibility_changed.connect(self.on_visibility_changed)
         self.btn_save.clicked.connect(self.save_current_case)
-        self.btn_undo.clicked.connect(self.undo_last_action)
+        self.btn_undo.clicked.connect(self.handle_undo_shortcut)
         self.btn_redo.clicked.connect(self.redo_last_action)
         self.btn_view_occlusal.clicked.connect(lambda: self.set_orthographic_view("occlusal"))
         self.btn_view_buccal.clicked.connect(lambda: self.set_orthographic_view("buccal"))
@@ -307,7 +308,7 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Escape), self).activated.connect(self.reset_loop_fill_session)
         QShortcut(QKeySequence(Qt.Key_S), self).activated.connect(self.smooth_current_selection)
         QShortcut(QKeySequence("Shift+S"), self).activated.connect(self.toggle_local_smooth_mode)
-        QShortcut(QKeySequence.Undo, self).activated.connect(self.undo_last_action)
+        QShortcut(QKeySequence.Undo, self).activated.connect(self.handle_undo_shortcut)
         QShortcut(QKeySequence.Redo, self).activated.connect(self.redo_last_action)
         QShortcut(QKeySequence.Save, self).activated.connect(self.save_current_case)
 
@@ -502,6 +503,7 @@ class MainWindow(QMainWindow):
         self.loop_fill_session = LoopFillSession()
         if hasattr(self.scene, "clear_loop_fill_overlay"):
             self.scene.clear_loop_fill_overlay()
+        self._sync_mode_buttons()
         self._update_status_bar("已重置线框路径")
 
     def _build_front_editable_mask(self, seed_vertex: int) -> np.ndarray:
@@ -521,14 +523,66 @@ class MainWindow(QMainWindow):
         visible_candidates = self.current_mesh_index.filter_by_view_direction(
             candidate_vertices,
             camera_position=camera_position,
-            min_view_dot=0.10,
+            min_view_dot=0.18,
         )
         if visible_candidates.size == 0:
             mask[int(seed_vertex)] = True
             return mask
 
-        mask[visible_candidates] = True
-        mask[int(seed_vertex)] = True
+        front_candidates = self.current_mesh_index.filter_by_normal_angle(
+            visible_candidates,
+            reference_vertex=int(seed_vertex),
+            max_angle_degrees=85.0,
+        )
+        if front_candidates.size == 0:
+            front_candidates = np.asarray([int(seed_vertex)], dtype=np.int32)
+
+        seed_point = self.current_mesh_index.points[int(seed_vertex)]
+        view_vector = camera_position - seed_point
+        view_length = float(np.linalg.norm(view_vector))
+        if view_length <= 1e-12:
+            view_vector = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        else:
+            view_vector = view_vector / view_length
+
+        seed_neighbors = self.current_mesh_index.vertex_neighbors[int(seed_vertex)]
+        if len(seed_neighbors) == 0:
+            seed_scale = 1.0
+        else:
+            neighbor_points = self.current_mesh_index.points[np.asarray(seed_neighbors, dtype=np.int32)]
+            neighbor_distances = np.linalg.norm(neighbor_points - seed_point[None, :], axis=1)
+            valid_distances = neighbor_distances[neighbor_distances > 1e-9]
+            if valid_distances.size == 0:
+                seed_scale = 1.0
+            else:
+                seed_scale = float(np.median(valid_distances))
+
+        candidate_points = self.current_mesh_index.points[front_candidates]
+        depth_delta = np.abs(np.einsum("ij,j->i", candidate_points - seed_point[None, :], view_vector))
+        depth_band = max(seed_scale * 12.0, float(self.current_brush_radius) * 4.0, 4.0)
+        front_candidates = front_candidates[depth_delta <= depth_band]
+        if front_candidates.size == 0:
+            front_candidates = np.asarray([int(seed_vertex)], dtype=np.int32)
+
+        candidate_mask = np.zeros(total_vertices, dtype=bool)
+        candidate_mask[front_candidates] = True
+        candidate_mask[int(seed_vertex)] = True
+
+        stack = [int(seed_vertex)]
+        while stack:
+            current_vertex = stack.pop()
+            if mask[current_vertex]:
+                continue
+            mask[current_vertex] = True
+            for neighbor in self.current_mesh_index.vertex_neighbors[current_vertex]:
+                neighbor = int(neighbor)
+                if not candidate_mask[neighbor] or mask[neighbor]:
+                    continue
+                stack.append(neighbor)
+
+        if not np.any(mask):
+            mask[int(seed_vertex)] = True
+
         editable_mask = np.zeros(total_vertices, dtype=bool)
         editable_vertices = self._filter_editable_vertices(np.flatnonzero(mask))
         if editable_vertices.size > 0:
@@ -546,9 +600,16 @@ class MainWindow(QMainWindow):
         remaining_vertices = [int(v) for v in self.loop_fill_session.control_vertices[:-1]]
         new_session = LoopFillSession()
         for vertex_id in remaining_vertices:
-            new_session = add_loop_fill_control_vertex(new_session, vertex_id, self.current_mesh_index)
+            allowed_mask = self._build_front_editable_mask(int(vertex_id))
+            new_session = add_loop_fill_control_vertex(
+                new_session,
+                vertex_id,
+                self.current_mesh_index,
+                allowed_mask=allowed_mask,
+            )
         self.loop_fill_session = new_session
         self._update_loop_fill_visualization()
+        self._sync_mode_buttons()
         self._update_status_bar(f"已撤销一个线框点，剩余 {len(self.loop_fill_session.control_vertices)} 个")
 
     def close_current_loop_fill(self) -> None:
@@ -566,6 +627,7 @@ class MainWindow(QMainWindow):
             allowed_mask=allowed_mask,
         )
         self._update_loop_fill_visualization()
+        self._sync_mode_buttons()
         self._append_info("线框已闭合，请点击内部区域或使用“填充当前悬浮点”完成填充")
         self._update_status_bar("线框已闭合，请指定内部种子点")
 
@@ -573,7 +635,11 @@ class MainWindow(QMainWindow):
         if self.current_case is None or self.current_case.hovered_vertex_id is None:
             self._update_status_bar("请先把鼠标悬浮到线框内部区域")
             return
-        self._apply_loop_fill_from_seed(int(self.current_case.hovered_vertex_id))
+        hovered_vertex = int(self.current_case.hovered_vertex_id)
+        if self._filter_editable_vertices(np.asarray([hovered_vertex], dtype=np.int32)).size == 0:
+            self._update_status_bar("当前悬浮点已隐藏或不可编辑，请先显示后再填充")
+            return
+        self._apply_loop_fill_from_seed(hovered_vertex)
 
     def _handle_loop_fill_click(self, event: QEvent) -> bool:
         if self.current_case is None or self.current_mesh_index is None:
@@ -594,6 +660,7 @@ class MainWindow(QMainWindow):
                 allowed_mask=allowed_mask,
             )
             self._update_loop_fill_visualization()
+            self._sync_mode_buttons()
             self._update_status_bar(f"线框已添加点 {len(self.loop_fill_session.control_vertices)} / 至少 3 个")
             return True
 
@@ -907,18 +974,17 @@ class MainWindow(QMainWindow):
 
         current_labels = self.current_case.labels[indices]
         if not self.current_case.visible_labels:
-            keep_mask = current_labels == 0
-            return indices[keep_mask]
+            return np.empty(0, dtype=np.int32)
 
         visible_array = np.asarray(sorted(self.current_case.visible_labels), dtype=np.int32)
-        keep_mask = (current_labels == 0) | np.isin(current_labels, visible_array)
+        keep_mask = np.isin(current_labels, visible_array)
         return indices[keep_mask]
 
     def _is_target_label_editable(self, label: int) -> bool:
         if self.current_case is None:
             return False
         label = int(label)
-        return label == 0 or label in self.current_case.visible_labels
+        return label in self.current_case.visible_labels
 
     def _filter_result_hidden_targets(self, vertex_indices: np.ndarray, before_labels: np.ndarray, after_labels: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self.current_case is None:
@@ -935,11 +1001,18 @@ class MainWindow(QMainWindow):
             return indices, before, after
 
         if not self.current_case.visible_labels:
-            keep_mask = after == 0
-            return indices[keep_mask], before[keep_mask], after[keep_mask]
+            self.current_case.labels[indices] = before
+            return (
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.int32),
+            )
 
         visible_array = np.asarray(sorted(self.current_case.visible_labels), dtype=np.int32)
-        keep_mask = (after == 0) | np.isin(after, visible_array)
+        keep_mask = np.isin(after, visible_array)
+        blocked_mask = ~keep_mask
+        if np.any(blocked_mask):
+            self.current_case.labels[indices[blocked_mask]] = before[blocked_mask]
         return indices[keep_mask], before[keep_mask], after[keep_mask]
 
     def select_data_folder(self) -> None:
@@ -1174,11 +1247,13 @@ class MainWindow(QMainWindow):
             "1. 点击【线框填充:开(F2)】。\n"
             "2. 在模型上依次左键点出边界点。\n"
             "3. F2 模式下如果要转视角，请改用右键拖拽旋转。\n"
-            "4. 至少 3 个点后，点击【闭合线框(Enter)】。\n"
-            "5. 把鼠标移动到你认为在线框内部的区域。\n"
-            "6. 点击【填充当前悬浮点(Space)】或按 Space，用当前悬浮点作为内部种子。\n"
-            "7. 系统会把线框闭合边界所圈住的区域整体替换成当前画笔标签；最终保存时会自动重建 instance。\n"
-            "8. 若想重来，点击【重置线框(Esc)】。\n\n"
+            "4. 当前线框会尽量沿模型表面生成贴面路径，并且会受正常遮挡关系影响。\n"
+            "5. 至少 3 个点后，点击【闭合线框(Enter)】。\n"
+            "6. 把鼠标移动到你认为在线框内部的区域。\n"
+            "7. 点击【填充当前悬浮点(Space)】或按 Space，用当前悬浮点作为内部种子。\n"
+            "8. 系统会把线框边界圈住的区域整体替换成当前画笔标签，而不是只改原标签一致的那一块；最终保存时会自动重建 instance。\n"
+            "9. 当前路径与填充也会优先限制在当前前侧局部表面，尽量避免穿到对侧。\n"
+            "10. 若想重来，点击【重置线框(Esc)】。\n\n"
             "八、当前版本已可用功能\n"
             "1. OBJ+JSON 扫描、加载、显示、保存。\n"
             "2. FDI 画笔选牙位与牙龈 0 快速入口。\n"
@@ -1201,14 +1276,23 @@ class MainWindow(QMainWindow):
     def hide_hovered_label(self) -> None:
         if self.current_case is None:
             return
+        hovered_vertex_id = self.current_case.hovered_vertex_id
+        if hovered_vertex_id is None or hovered_vertex_id < 0:
+            return
         label_value = int(self.current_case.hovered_label)
-        if label_value <= 0:
+        if label_value < 0:
             return
         self.fdi_panel.hide_label(label_value)
         self.current_case.set_label_visibility(label_value, False)
+        self.current_case.set_hovered_vertex(None)
+        self._last_hover_state = None
+        self.scene.update_brush_cursor((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), self.current_brush_radius, visible=False)
         self.scene.refresh_visibility()
         self._refresh_case_summary()
-        self._update_status_bar(f"已隐藏牙位 {label_value}")
+        if label_value == 0:
+            self._update_status_bar("已隐藏牙龈 0")
+        else:
+            self._update_status_bar(f"已隐藏牙位 {label_value}")
 
     def isolate_hovered_label(self) -> None:
         if self.current_case is None:
@@ -1393,6 +1477,12 @@ class MainWindow(QMainWindow):
         self._append_info(f"孤岛清理完成：调整 {len(result.vertex_indices)} 个顶点")
         self._update_status_bar(f"孤岛清理完成：调整 {len(result.vertex_indices)} 个顶点")
 
+    def handle_undo_shortcut(self) -> None:
+        if self.loop_fill_mode and self.loop_fill_session.control_vertices:
+            self.undo_last_loop_fill_point()
+            return
+        self.undo_last_action()
+
     def undo_last_action(self) -> None:
         if self.current_case is None:
             return
@@ -1489,8 +1579,9 @@ class MainWindow(QMainWindow):
 
     def _sync_history_buttons(self) -> None:
         has_case = self.current_case is not None
+        loop_fill_can_undo = has_case and self.loop_fill_mode and bool(self.loop_fill_session.control_vertices)
         self.btn_save.setEnabled(has_case)
-        self.btn_undo.setEnabled(has_case and self.current_history.can_undo())
+        self.btn_undo.setEnabled(has_case and (self.current_history.can_undo() or loop_fill_can_undo))
         self.btn_redo.setEnabled(has_case and self.current_history.can_redo())
 
     def _refresh_case_summary(self) -> None:
@@ -1526,6 +1617,17 @@ class MainWindow(QMainWindow):
         self.btn_magic_wand.setStyleSheet(active_style if self.magic_wand_mode else inactive_style)
         self.btn_loop_fill_mode.setStyleSheet(active_style if self.loop_fill_mode else inactive_style)
         self.btn_local_smooth.setStyleSheet(active_style if self.local_smooth_mode else inactive_style)
+
+        has_loop_case = self.current_case is not None and self.current_mesh_index is not None
+        has_loop_points = bool(self.loop_fill_session.control_vertices)
+        loop_session_active = has_loop_case and self.loop_fill_mode
+        self.btn_loop_fill_close.setEnabled(
+            loop_session_active and not self.loop_fill_session.closed and len(self.loop_fill_session.control_vertices) >= 3
+        )
+        self.btn_loop_fill_apply.setEnabled(loop_session_active and self.loop_fill_session.closed)
+        self.btn_loop_fill_undo.setEnabled(loop_session_active and has_loop_points)
+        self.btn_loop_fill_reset.setEnabled(loop_session_active and (has_loop_points or self.loop_fill_session.closed))
+        self._sync_history_buttons()
 
     def _sync_brush_ui(self) -> None:
         red, green, blue = get_color_by_label(self.current_brush_label)
