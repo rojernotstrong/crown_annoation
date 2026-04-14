@@ -126,14 +126,46 @@ class FdiPanel(QFrame):
         root_layout.setContentsMargins(8, 8, 8, 8)
         root_layout.setSpacing(8)
 
+        header_row = QWidget(self)
+        header_layout = QHBoxLayout(header_row)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(8)
+
+        title_container = QWidget(header_row)
+        title_layout = QVBoxLayout(title_container)
+        title_layout.setContentsMargins(0, 0, 0, 0)
+        title_layout.setSpacing(2)
+
         title = QLabel("FDI 牙位面板")
         title.setStyleSheet("font-size: 15px; font-weight: bold;")
         hint = QLabel("灰显牙位表示当前病例未出现，但仍可点选补标；下方 👁 控制显隐。")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #666666; font-size: 12px;")
+        title_layout.addWidget(title)
+        title_layout.addWidget(hint)
 
-        root_layout.addWidget(title)
-        root_layout.addWidget(hint)
+        gingiva_container = QWidget(header_row)
+        gingiva_layout = QVBoxLayout(gingiva_container)
+        gingiva_layout.setContentsMargins(0, 0, 0, 0)
+        gingiva_layout.setSpacing(2)
+
+        gingiva_caption = QLabel("牙龈 0")
+        gingiva_caption.setStyleSheet("font-weight: bold; color: #444444;")
+        self.gingiva_cell = ToothCell(0, gingiva_container)
+        self.gingiva_cell.label_clicked.connect(self._handle_label_clicked)
+        self.gingiva_cell.visibility_changed.connect(self.visibility_changed.emit)
+        self.gingiva_cell.set_existing(True)
+        self.gingiva_cell.setToolTip("牙龈 0：可用于把误标区域快速改回牙龈")
+        self.gingiva_cell.label_button.setToolTip("牙龈 0：可用于把误标区域快速改回牙龈")
+        self.gingiva_cell.eye_button.setToolTip("控制牙龈 0 的显示与隐藏")
+        self.cells[0] = self.gingiva_cell
+        gingiva_layout.addWidget(gingiva_caption)
+        gingiva_layout.addWidget(self.gingiva_cell)
+
+        header_layout.addWidget(title_container, stretch=1)
+        header_layout.addWidget(gingiva_container, stretch=0)
+
+        root_layout.addWidget(header_row)
         root_layout.addWidget(self._build_arch_row("上颌", UPPER_ARCH_LABELS))
         root_layout.addWidget(self._build_arch_row("下颌", LOWER_ARCH_LABELS))
         root_layout.addStretch(1)
@@ -175,7 +207,7 @@ class FdiPanel(QFrame):
     def set_existing_labels(self, existing_labels: Iterable[int]) -> None:
         existing_set = {int(value) for value in existing_labels}
         for label_value, cell in self.cells.items():
-            cell.set_existing(label_value in existing_set)
+            cell.set_existing(label_value == 0 or label_value in existing_set)
 
     def set_visibility_map(self, visibility_map: Dict[int, bool]) -> None:
         for label_value, cell in self.cells.items():

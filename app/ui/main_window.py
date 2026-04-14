@@ -66,6 +66,7 @@ class MainWindow(QMainWindow):
         self.is_brush_stroking: bool = False
         self.stroke_original_labels: dict[int, int] = {}
         self.brush_lock_mode: bool = False
+        self.local_smooth_mode: bool = False
         self.magic_wand_mode: bool = False
         self.magic_wand_selection: Optional[MagicWandSelection] = None
         self.loop_fill_mode: bool = False
@@ -112,8 +113,10 @@ class MainWindow(QMainWindow):
         self.btn_loop_fill_mode = QPushButton("")
         self.btn_loop_fill_close = QPushButton("闭合线框(Enter)")
         self.btn_loop_fill_apply = QPushButton("填充当前悬浮点(Space)")
+        self.btn_loop_fill_undo = QPushButton("撤销线框点(Backspace)")
         self.btn_loop_fill_reset = QPushButton("重置线框(Esc)")
         self.btn_smooth = QPushButton("边缘平滑(S)")
+        self.btn_local_smooth = QPushButton("")
         self.btn_despeckle = QPushButton("孤岛清理")
         self.btn_hide_hovered = QPushButton("隐藏悬浮牙(H)")
         self.btn_isolate_hovered = QPushButton("孤立悬浮牙(Shift+H)")
@@ -131,8 +134,10 @@ class MainWindow(QMainWindow):
         self.btn_help.setToolTip("打开软件使用说明、按钮说明和全部快捷键说明")
         self.btn_loop_fill_close.setToolTip("在线框模式下，至少放置 3 个点后闭合边界（快捷键 Enter）")
         self.btn_loop_fill_apply.setToolTip("线框闭合后，把当前鼠标悬浮到内部区域，再点击此按钮或按 Space 执行填充")
+        self.btn_loop_fill_undo.setToolTip("撤销最近一次线框点点操作（快捷键 Backspace）")
         self.btn_loop_fill_reset.setToolTip("清空当前线框路径并重新开始（快捷键 Esc）")
         self.btn_smooth.setToolTip("对当前魔棒选区或当前悬浮连通域执行一次边缘平滑（快捷键 S）")
+        self.btn_local_smooth.setToolTip("开启后，像涂抹一样只对刷到的区域执行局部平滑")
         self.btn_despeckle.setToolTip("扫描并清理小型孤岛斑块，自动合并到邻接主标签")
         self.btn_hide_hovered.setToolTip("隐藏当前鼠标悬浮牙位（快捷键 H）")
         self.btn_isolate_hovered.setToolTip("孤立显示当前鼠标悬浮牙位（快捷键 Shift+H）")
@@ -145,7 +150,7 @@ class MainWindow(QMainWindow):
         self.slider_brush_radius = QSlider(Qt.Horizontal)
         self.slider_brush_radius.setMinimum(1)
         self.slider_brush_radius.setMaximum(100)
-        self.slider_brush_radius.setValue(int(round(self.current_brush_radius * 10)))
+        self.slider_brush_radius.setValue(self._radius_to_slider_value(self.current_brush_radius))
         self.slider_brush_radius.setFixedWidth(140)
         self.slider_brush_radius.setToolTip("拖动调节笔刷大小")
 
@@ -215,6 +220,7 @@ class MainWindow(QMainWindow):
             self.btn_loop_fill_apply,
             self.btn_loop_fill_reset,
             self.btn_smooth,
+            self.btn_local_smooth,
             self.btn_despeckle,
         ]
         for index, button in enumerate(tool_buttons):
@@ -271,8 +277,10 @@ class MainWindow(QMainWindow):
         self.btn_loop_fill_mode.clicked.connect(self.toggle_loop_fill_mode)
         self.btn_loop_fill_close.clicked.connect(self.close_current_loop_fill)
         self.btn_loop_fill_apply.clicked.connect(self.apply_loop_fill_from_hovered)
+        self.btn_loop_fill_undo.clicked.connect(self.undo_last_loop_fill_point)
         self.btn_loop_fill_reset.clicked.connect(self.reset_loop_fill_session)
         self.btn_smooth.clicked.connect(self.smooth_current_selection)
+        self.btn_local_smooth.clicked.connect(self.toggle_local_smooth_mode)
         self.btn_despeckle.clicked.connect(self.run_despeckle)
         self.btn_hide_hovered.clicked.connect(self.hide_hovered_label)
         self.btn_isolate_hovered.clicked.connect(self.isolate_hovered_label)
@@ -294,8 +302,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence(Qt.Key_Return), self).activated.connect(self.close_current_loop_fill)
         QShortcut(QKeySequence(Qt.Key_Enter), self).activated.connect(self.close_current_loop_fill)
         QShortcut(QKeySequence(Qt.Key_Space), self).activated.connect(self.apply_loop_fill_from_hovered)
+        QShortcut(QKeySequence(Qt.Key_Backspace), self).activated.connect(self.undo_last_loop_fill_point)
         QShortcut(QKeySequence(Qt.Key_Escape), self).activated.connect(self.reset_loop_fill_session)
         QShortcut(QKeySequence(Qt.Key_S), self).activated.connect(self.smooth_current_selection)
+        QShortcut(QKeySequence("Shift+S"), self).activated.connect(self.toggle_local_smooth_mode)
         QShortcut(QKeySequence.Undo, self).activated.connect(self.undo_last_action)
         QShortcut(QKeySequence.Redo, self).activated.connect(self.redo_last_action)
         QShortcut(QKeySequence.Save, self).activated.connect(self.save_current_case)
@@ -336,7 +346,7 @@ class MainWindow(QMainWindow):
                 if event.button() == Qt.LeftButton and self.loop_fill_mode and not (event.modifiers() & (Qt.AltModifier | Qt.ShiftModifier | Qt.ControlModifier)):
                     if self._handle_loop_fill_click(event):
                         return True
-                if event.button() == Qt.LeftButton and (((event.modifiers() & Qt.ShiftModifier) or self.brush_lock_mode) and not self.magic_wand_mode and not self.loop_fill_mode):
+                if event.button() == Qt.LeftButton and (((event.modifiers() & Qt.ShiftModifier) or self.brush_lock_mode or self.local_smooth_mode) and not self.magic_wand_mode and not self.loop_fill_mode):
                     self._start_brush_stroke()
                     self._handle_scene_mouse_move(event)
                     self._apply_brush_at_event(event)
@@ -416,6 +426,7 @@ class MainWindow(QMainWindow):
     def toggle_brush_lock_mode(self) -> None:
         self.brush_lock_mode = not self.brush_lock_mode
         if self.brush_lock_mode:
+            self.local_smooth_mode = False
             self.magic_wand_mode = False
             self.magic_wand_selection = None
             self.loop_fill_mode = False
@@ -426,6 +437,20 @@ class MainWindow(QMainWindow):
         self._append_info(f"涂抹模式已{state}")
         self._update_status_bar(f"涂抹模式已{state}")
 
+    def toggle_local_smooth_mode(self) -> None:
+        self.local_smooth_mode = not self.local_smooth_mode
+        if self.local_smooth_mode:
+            self.brush_lock_mode = False
+            self.magic_wand_mode = False
+            self.magic_wand_selection = None
+            self.loop_fill_mode = False
+            self.reset_loop_fill_session()
+        self._sync_mode_buttons()
+        self._sync_brush_ui()
+        state = "开启" if self.local_smooth_mode else "关闭"
+        self._append_info(f"局部平滑模式已{state}")
+        self._update_status_bar(f"局部平滑模式已{state}")
+
     def toggle_magic_wand_mode(self) -> None:
         self.magic_wand_mode = not self.magic_wand_mode
         if self.magic_wand_mode:
@@ -434,6 +459,8 @@ class MainWindow(QMainWindow):
             self.reset_loop_fill_session()
         else:
             self.magic_wand_selection = None
+            if hasattr(self.scene, "clear_selection_overlay"):
+                self.scene.clear_selection_overlay()
         self._sync_mode_buttons()
         self._sync_brush_ui()
         state = "开启" if self.magic_wand_mode else "关闭"
@@ -461,6 +488,53 @@ class MainWindow(QMainWindow):
             self.scene.clear_loop_fill_overlay()
         self._update_status_bar("已重置线框路径")
 
+    def _build_front_editable_mask(self, seed_vertex: int) -> np.ndarray:
+        if self.current_mesh_index is None:
+            return np.empty(0, dtype=bool)
+
+        total_vertices = len(self.current_mesh_index.points)
+        if total_vertices == 0:
+            return np.empty(0, dtype=bool)
+
+        mask = np.zeros(total_vertices, dtype=bool)
+        if seed_vertex < 0 or seed_vertex >= total_vertices:
+            return mask
+
+        camera_position = np.asarray(self.scene.renderer.GetActiveCamera().GetPosition(), dtype=np.float64)
+        candidate_vertices = np.arange(total_vertices, dtype=np.int32)
+        visible_candidates = self.current_mesh_index.filter_by_view_direction(
+            candidate_vertices,
+            camera_position=camera_position,
+            min_view_dot=0.10,
+        )
+        if visible_candidates.size == 0:
+            mask[int(seed_vertex)] = True
+            return mask
+
+        mask[visible_candidates] = True
+        mask[int(seed_vertex)] = True
+        editable_mask = np.zeros(total_vertices, dtype=bool)
+        editable_vertices = self._filter_editable_vertices(np.flatnonzero(mask))
+        if editable_vertices.size > 0:
+            editable_mask[editable_vertices] = True
+        editable_mask[int(seed_vertex)] = True
+        return editable_mask
+
+    def undo_last_loop_fill_point(self) -> None:
+        if self.current_mesh_index is None:
+            return
+        if not self.loop_fill_session.control_vertices:
+            self._update_status_bar("没有可撤销的线框点")
+            return
+
+        remaining_vertices = [int(v) for v in self.loop_fill_session.control_vertices[:-1]]
+        new_session = LoopFillSession()
+        for vertex_id in remaining_vertices:
+            new_session = add_loop_fill_control_vertex(new_session, vertex_id, self.current_mesh_index)
+        self.loop_fill_session = new_session
+        self._update_loop_fill_visualization()
+        self._update_status_bar(f"已撤销一个线框点，剩余 {len(self.loop_fill_session.control_vertices)} 个")
+
     def close_current_loop_fill(self) -> None:
         if not self.loop_fill_mode:
             self._update_status_bar("请先开启线框闭合填充模式")
@@ -468,7 +542,13 @@ class MainWindow(QMainWindow):
         if len(self.loop_fill_session.control_vertices) < 3:
             self._update_status_bar("至少需要 3 个点才能闭合线框")
             return
-        self.loop_fill_session = close_loop_fill_session(self.loop_fill_session, self.current_mesh_index)
+        close_seed = int(self.loop_fill_session.control_vertices[-1])
+        allowed_mask = self._build_front_editable_mask(close_seed)
+        self.loop_fill_session = close_loop_fill_session(
+            self.loop_fill_session,
+            self.current_mesh_index,
+            allowed_mask=allowed_mask,
+        )
         self._update_loop_fill_visualization()
         self._append_info("线框已闭合，请点击内部区域或使用“填充当前悬浮点”完成填充")
         self._update_status_bar("线框已闭合，请指定内部种子点")
@@ -490,10 +570,12 @@ class MainWindow(QMainWindow):
             return False
 
         if not self.loop_fill_session.closed:
+            allowed_mask = self._build_front_editable_mask(int(vertex_id))
             self.loop_fill_session = add_loop_fill_control_vertex(
                 self.loop_fill_session,
                 int(vertex_id),
                 self.current_mesh_index,
+                allowed_mask=allowed_mask,
             )
             self._update_loop_fill_visualization()
             self._update_status_bar(f"线框已添加点 {len(self.loop_fill_session.control_vertices)} / 至少 3 个")
@@ -511,11 +593,13 @@ class MainWindow(QMainWindow):
             self._update_status_bar(f"当前目标牙位 {self.current_brush_label} 已隐藏，请先显示后再填充")
             return False
 
+        allowed_mask = self._build_front_editable_mask(int(seed_vertex))
         preview = preview_loop_fill_region(
             self.current_mesh_index,
             self.current_case.labels,
             self.loop_fill_session,
             int(seed_vertex),
+            allowed_mask=allowed_mask,
         )
         fill_vertices = self._filter_editable_vertices(preview.suggested_fill_vertices)
         if fill_vertices.size == 0:
@@ -583,6 +667,8 @@ class MainWindow(QMainWindow):
 
         selection.vertex_indices = filtered_indices
         self.magic_wand_selection = selection
+        if hasattr(self.scene, "update_selection_overlay"):
+            self.scene.update_selection_overlay(selection.vertex_indices)
         self._append_info(
             f"魔棒选中：标签 {selection.label}，连通域顶点数 {len(selection.vertex_indices)}，请点击目标牙位执行替换"
         )
@@ -636,6 +722,8 @@ class MainWindow(QMainWindow):
             f"魔棒替换完成：{len(result.vertex_indices)} 个顶点 -> 标签 {target_label}"
         )
         self.magic_wand_selection = None
+        if hasattr(self.scene, "clear_selection_overlay"):
+            self.scene.clear_selection_overlay()
         return True
 
     def _start_brush_stroke(self) -> None:
@@ -677,7 +765,7 @@ class MainWindow(QMainWindow):
     def _apply_brush_at_event(self, event: QEvent) -> bool:
         if self.current_case is None or self.current_mesh_index is None:
             return False
-        if not self._is_target_label_editable(self.current_brush_label):
+        if not self.local_smooth_mode and not self._is_target_label_editable(self.current_brush_label):
             self._update_status_bar(f"当前目标牙位 {self.current_brush_label} 已隐藏，请先显示后再涂抹")
             return False
 
@@ -692,6 +780,9 @@ class MainWindow(QMainWindow):
         if brush_vertices.size == 0:
             return False
 
+        if self.local_smooth_mode:
+            return self._apply_local_smooth_vertices(brush_vertices)
+
         before_labels = self.current_case.labels[brush_vertices].copy()
         changed_mask = before_labels != self.current_brush_label
         if not np.any(changed_mask):
@@ -705,6 +796,39 @@ class MainWindow(QMainWindow):
 
         self.current_case.apply_label_to_vertices(changed_indices, self.current_brush_label)
         self.scene.apply_partial_label_colors(self.current_case.labels, changed_indices)
+        self.btn_save.setEnabled(True)
+        self.scene.render()
+        return True
+
+    def _apply_local_smooth_vertices(self, focus_vertices: np.ndarray) -> bool:
+        if self.current_case is None or self.current_mesh_index is None:
+            return False
+
+        result = smooth_boundary_majority_vote(
+            self.current_mesh_index,
+            self.current_case.labels,
+            focus_vertices,
+            locked_label=None,
+            iterations=1,
+        )
+        filtered_indices, filtered_before, filtered_after = self._filter_result_hidden_targets(
+            result.vertex_indices,
+            result.before_labels,
+            result.after_labels,
+        )
+        if filtered_indices.size == 0:
+            return False
+
+        result.vertex_indices = filtered_indices
+        result.before_labels = filtered_before
+        result.after_labels = filtered_after
+
+        for vertex_index, before_label in zip(result.vertex_indices.tolist(), result.before_labels.tolist()):
+            if int(vertex_index) not in self.stroke_original_labels:
+                self.stroke_original_labels[int(vertex_index)] = int(before_label)
+
+        self.current_case.dirty = True
+        self.scene.apply_partial_label_colors(self.current_case.labels, result.vertex_indices)
         self.btn_save.setEnabled(True)
         self.scene.render()
         return True
@@ -947,22 +1071,24 @@ class MainWindow(QMainWindow):
             "1. 读取同名配对的 .obj 与 .json。\n"
             "2. 在 3D 视图中查看当前逐顶点 labels 与牙位颜色。\n"
             "3. 修改 labels 后，保存时自动按真实网格拓扑重建 instances。\n"
-            "4. 支持笔刷、吸管、魔棒、边缘平滑、孤岛清理、隐藏/孤立显示、线框闭合填充等精修流程。\n\n"
+            "4. 支持笔刷、吸管、魔棒、边缘平滑、局部平滑、孤岛清理、隐藏/孤立显示、线框闭合填充等精修流程。\n\n"
             "二、推荐上手流程（新手版）\n"
             "1. 点击【选择数据目录】导入包含 .obj + .json 的主目录。\n"
             "2. 在左侧病例列表中选择一个病例。\n"
             "3. 在左侧 FDI 面板点击牙位，设置当前画笔标签。\n"
             "4. 先观察右侧 3D 模型颜色与牙位文字是否正确。\n"
-            "5. 用【笔刷大小】滑条调节大小；或者在 3D 区按住 Ctrl + 鼠标滚轮调节。\n"
+            "5. 用【笔刷大小】滑条调节大小；或者在 3D 区按住 Ctrl + 鼠标滚轮调节。当前范围已经压缩到 0.1–2.5，细分仍保留 100 级。\n"
             "6. 按住 Shift + 左键拖拽临时涂抹；或者点击【涂抹模式:开(C)】后直接左键涂抹。\n"
             "7. 笔刷当前会优先限制在当前正面表面邻域，尽量避免穿透去处理对侧。\n"
             "8. 用 Alt + 左键做吸管取色，快速切换当前画笔标签。\n"
-            "9. 需要整块替换时，点击【魔棒模式:开(M)】后点模型，再点 FDI 面板目标牙位。\n"
+            "9. 需要整块替换时，点击【魔棒模式:开(M)】后点模型，再点 FDI 面板目标牙位；当前会同时显示高亮选区。\n"
             "10. 需要清理边缘时，点击【边缘平滑(S)】。\n"
-            "11. 需要清理碎片孤岛时，点击【孤岛清理】。\n"
-            "12. 需要做线框闭合填充时，点击【线框填充:开(F2)】开始点点、闭合，再填充。\n"
-            "13. 修改完成后点击【保存(Ctrl+S)】。\n"
-            "14. 如果误操作，可点击【撤销(Ctrl+Z)】或【重做(Ctrl+Y)】。\n\n"
+            "11. 需要像涂抹一样只对刷到的局部区域做平滑时，点击【局部平滑:开(Shift+S)】。\n"
+            "12. 需要清理碎片孤岛时，点击【孤岛清理】。\n"
+            "13. 如果想把误标整块快速改回牙龈，可点 FDI 面板右上角的【牙龈 0】。\n"
+            "14. 需要做线框闭合填充时，点击【线框填充:开(F2)】开始点点、闭合，再填充。\n"
+            "15. 修改完成后点击【保存(Ctrl+S)】。\n"
+            "16. 如果误操作，可点击【撤销(Ctrl+Z)】或【重做(Ctrl+Y)】。\n\n"
             "三、鼠标操作\n"
             "1. 左键拖拽：旋转视角。\n"
             "2. 中键拖拽：平移视角。\n"
@@ -986,20 +1112,23 @@ class MainWindow(QMainWindow):
             "8. 隐藏悬浮牙(H)：隐藏当前鼠标悬浮到的牙位。\n"
             "9. 孤立悬浮牙(Shift+H)：仅显示当前鼠标悬浮牙位。\n"
             "10. 涂抹模式:开/关(C)：切换锁定涂抹模式。\n"
-            "11. 魔棒模式:开/关(M)：切换整块连通域选择模式。\n"
+            "11. 魔棒模式:开/关(M)：切换整块连通域选择模式，并高亮显示当前选区。\n"
             "12. 线框填充:开/关(F2)：切换线框闭合填充模式。\n"
             "13. 闭合线框(Enter)：当已经点了至少 3 个点后，闭合当前线框边界。\n"
             "14. 填充当前悬浮点(Space)：闭合线框后，用当前鼠标悬浮点作为内部种子执行填充。\n"
-            "15. 重置线框(Esc)：清空当前线框路径，重新开始。\n"
-            "16. 边缘平滑(S)：对当前魔棒选区或悬浮连通域执行一次平滑。\n"
-            "17. 孤岛清理：扫描并清理小型孤岛斑块，自动并入周围主标签。\n"
-            "18. 使用说明：打开本帮助窗口。\n"
-            "19. 笔刷大小滑条：拖动调节画笔半径。\n\n"
+            "15. 撤销线框点(Backspace)：撤销最近一次点点操作。\n"
+            "16. 重置线框(Esc)：清空当前线框路径，重新开始。\n"
+            "17. 边缘平滑(S)：对当前魔棒选区或悬浮连通域执行一次平滑。\n"
+            "18. 局部平滑:开/关(Shift+S)：像涂抹一样只对刷过区域执行平滑。\n"
+            "19. 孤岛清理：扫描并清理小型孤岛斑块，自动并入周围主标签。\n"
+            "20. 使用说明：打开本帮助窗口。\n"
+            "21. 笔刷大小滑条：拖动调节画笔半径（当前范围 0.1–2.5）。\n\n"
             "五、左侧 FDI 面板说明\n"
             "1. 点击牙位按钮：把当前画笔切换到该牙位。\n"
-            "2. 灰显牙位：表示当前病例中暂时没有该牙位，但仍可点选用于补标。\n"
-            "3. 牙位下方的小眼睛：控制该牙位显示/隐藏。\n"
-            "4. 若魔棒已经选中连通域，再点 FDI 牙位按钮会把整块替换成该牙位。\n\n"
+            "2. 右上角新增【牙龈 0】入口，可把误标整块快速改回牙龈。\n"
+            "3. 灰显牙位：表示当前病例中暂时没有该牙位，但仍可点选用于补标。\n"
+            "4. 牙位下方的小眼睛：控制该牙位显示/隐藏。\n"
+            "5. 若魔棒已经选中连通域，再点 FDI 牙位按钮会把整块替换成该牙位。\n\n"
             "六、快捷键总览\n"
             "1. ↑ / ↓：上一个病例 / 下一个病例。\n"
             "2. 1 / 2 / 3：咬合面 / 颊侧 / 舌侧视图。\n"
@@ -1011,14 +1140,16 @@ class MainWindow(QMainWindow):
             "8. F2：切换【线框填充模式】。\n"
             "9. Enter：闭合当前线框。\n"
             "10. Space：使用当前悬浮点执行线框填充。\n"
-            "11. Esc：重置当前线框。\n"
-            "12. S：边缘平滑。\n"
-            "13. H：隐藏当前悬浮牙位。\n"
-            "14. Shift + H：孤立显示当前悬浮牙位。\n"
-            "15. A：恢复全部显示。\n"
-            "16. Ctrl + Z：撤销。\n"
-            "17. Ctrl + Y：重做。\n"
-            "18. Ctrl + S：保存。\n\n"
+            "11. Backspace：撤销最近一个线框点。\n"
+            "12. Esc：重置当前线框。\n"
+            "13. S：边缘平滑。\n"
+            "14. Shift + S：切换【局部平滑模式】。\n"
+            "15. H：隐藏当前悬浮牙位。\n"
+            "16. Shift + H：孤立显示当前悬浮牙位。\n"
+            "17. A：恢复全部显示。\n"
+            "18. Ctrl + Z：撤销。\n"
+            "19. Ctrl + Y：重做。\n"
+            "20. Ctrl + S：保存。\n\n"
             "七、线框闭合填充工作流\n"
             "1. 点击【线框填充:开(F2)】。\n"
             "2. 在模型上依次左键点出边界点。\n"
@@ -1026,21 +1157,22 @@ class MainWindow(QMainWindow):
             "4. 至少 3 个点后，点击【闭合线框(Enter)】。\n"
             "5. 把鼠标移动到你认为在线框内部的区域。\n"
             "6. 点击【填充当前悬浮点(Space)】或按 Space，用当前悬浮点作为内部种子。\n"
-            "7. 系统会根据当前画笔牙位，对边界阻断后的内部区域做填充，而不是整块连通域一起改。\n"
+            "7. 系统会把线框闭合边界所圈住的区域整体替换成当前画笔标签；最终保存时会自动重建 instance。\n"
             "8. 若想重来，点击【重置线框(Esc)】。\n\n"
             "八、当前版本已可用功能\n"
             "1. OBJ+JSON 扫描、加载、显示、保存。\n"
-            "2. FDI 画笔选牙位。\n"
+            "2. FDI 画笔选牙位与牙龈 0 快速入口。\n"
             "3. 临时涂抹与锁定涂抹。\n"
             "4. 吸管。\n"
             "5. 隐藏 / 孤立 / 全显。\n"
-            "6. 魔棒整块替换。\n"
+            "6. 魔棒整块替换 + 选区高亮。\n"
             "7. 边缘平滑。\n"
-            "8. 孤岛清理。\n"
-            "9. 线框闭合填充基础工作流。\n"
-            "10. 保存时自动重建 instances。\n"
-            "11. 撤销 / 重做 / 手动保存。\n"
-            "12. 笔刷大小滑条与 Ctrl+滚轮调半径。\n\n"
+            "8. 局部平滑模式。\n"
+            "9. 孤岛清理。\n"
+            "10. 线框闭合填充基础工作流。\n"
+            "11. 保存时自动重建 instances。\n"
+            "12. 撤销 / 重做 / 手动保存。\n"
+            "13. 笔刷大小滑条与 Ctrl+滚轮调半径（0.1–2.5）。\n\n"
             "九、当前版本说明\n"
             "1. 线框闭合填充目前已具备基础工作流和路径显示，但仍可继续增强更高级的测地线路径与更稳定的区域判定。\n"
             "2. 如果想先高效使用，优先掌握：选择目录 -> 选病例 -> 选牙位 -> 调笔刷大小 -> Shift 涂抹 / Alt 吸管 / 魔棒 / 保存。\n"
@@ -1080,8 +1212,16 @@ class MainWindow(QMainWindow):
         self._refresh_case_summary()
         self._update_status_bar("已恢复全部显示")
 
+    def _slider_value_to_radius(self, slider_value: int) -> float:
+        normalized = (max(1, min(100, int(slider_value))) - 1) / 99.0
+        return 0.1 + normalized * 2.4
+
+    def _radius_to_slider_value(self, radius: float) -> int:
+        normalized = (max(0.1, min(2.5, float(radius))) - 0.1) / 2.4
+        return int(round(normalized * 99.0)) + 1
+
     def _change_brush_radius(self, delta: float) -> None:
-        radius = min(10.0, max(0.1, self.current_brush_radius + float(delta)))
+        radius = min(2.5, max(0.1, self.current_brush_radius + float(delta)))
         self.current_brush_radius = radius
         if self.current_case is not None:
             self.current_case.set_brush_radius(radius)
@@ -1095,12 +1235,16 @@ class MainWindow(QMainWindow):
         delta = event.angleDelta().y()
         if delta == 0:
             return False
-        step = 0.2 if delta > 0 else -0.2
-        self._change_brush_radius(step)
+        slider_step = 1 if delta > 0 else -1
+        next_slider_value = max(
+            self.slider_brush_radius.minimum(),
+            min(self.slider_brush_radius.maximum(), self.slider_brush_radius.value() + slider_step),
+        )
+        self.on_brush_radius_slider_changed(next_slider_value)
         return True
 
     def on_brush_radius_slider_changed(self, slider_value: int) -> None:
-        radius = max(0.1, float(slider_value) / 10.0)
+        radius = self._slider_value_to_radius(slider_value)
         self.current_brush_radius = radius
         if self.current_case is not None:
             self.current_case.set_brush_radius(radius)
@@ -1345,8 +1489,23 @@ class MainWindow(QMainWindow):
         self.btn_brush_lock.setText(f"涂抹模式: {'开' if self.brush_lock_mode else '关'}(C)")
         self.btn_magic_wand.setText(f"魔棒模式: {'开' if self.magic_wand_mode else '关'}(M)")
         self.btn_loop_fill_mode.setText(f"线框填充: {'开' if self.loop_fill_mode else '关'}(F2)")
+        self.btn_local_smooth.setText(f"局部平滑: {'开' if self.local_smooth_mode else '关'}(Shift+S)")
         self.btn_brush_lock.setToolTip("切换锁定涂抹模式；开启后左键直接涂抹（快捷键 C）")
         self.btn_magic_wand.setToolTip("切换魔棒模式；开启后左键点模型选中同标签连通域（快捷键 M）")
+
+        active_style = (
+            "QPushButton {"
+            "background-color: #ffd54f;"
+            "border: 2px solid #ff9800;"
+            "border-radius: 6px;"
+            "font-weight: bold;"
+            "}"
+        )
+        inactive_style = ""
+        self.btn_brush_lock.setStyleSheet(active_style if self.brush_lock_mode else inactive_style)
+        self.btn_magic_wand.setStyleSheet(active_style if self.magic_wand_mode else inactive_style)
+        self.btn_loop_fill_mode.setStyleSheet(active_style if self.loop_fill_mode else inactive_style)
+        self.btn_local_smooth.setStyleSheet(active_style if self.local_smooth_mode else inactive_style)
 
     def _sync_brush_ui(self) -> None:
         red, green, blue = get_color_by_label(self.current_brush_label)
@@ -1354,7 +1513,7 @@ class MainWindow(QMainWindow):
             "border: 1px solid #666666; border-radius: 4px; "
             f"background-color: rgb({red}, {green}, {blue});"
         )
-        slider_value = int(round(self.current_brush_radius * 10))
+        slider_value = self._radius_to_slider_value(self.current_brush_radius)
         if self.slider_brush_radius.value() != slider_value:
             self.slider_brush_radius.blockSignals(True)
             self.slider_brush_radius.setValue(slider_value)

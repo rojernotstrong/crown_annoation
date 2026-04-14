@@ -241,18 +241,120 @@ def despeckle_small_components(
     )
 
 
+def _point_to_segment_distance(points: np.ndarray, start_point: np.ndarray, end_point: np.ndarray) -> np.ndarray:
+    segment = end_point - start_point
+    length_sq = float(np.dot(segment, segment))
+    if length_sq <= 1e-12:
+        return np.linalg.norm(points - start_point[None, :], axis=1)
+
+    projections = np.einsum("ij,j->i", points - start_point[None, :], segment) / length_sq
+    projections = np.clip(projections, 0.0, 1.0)
+    closest = start_point[None, :] + projections[:, None] * segment[None, :]
+    return np.linalg.norm(points - closest, axis=1)
+
+
+def _estimate_vertex_scale(mesh_index: MeshIndex, vertex_id: int) -> float:
+    neighbors = mesh_index.vertex_neighbors[int(vertex_id)]
+    if len(neighbors) == 0:
+        return 1.0
+    center = mesh_index.points[int(vertex_id)]
+    neighbor_points = mesh_index.points[np.asarray(neighbors, dtype=np.int32)]
+    distances = np.linalg.norm(neighbor_points - center[None, :], axis=1)
+    valid = distances[distances > 1e-9]
+    if valid.size == 0:
+        return 1.0
+    return float(np.median(valid))
+
+
 def _shortest_path_vertices(
     mesh_index: MeshIndex,
     start_vertex: int,
     end_vertex: int,
+    allowed_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     start = int(start_vertex)
     end = int(end_vertex)
     if start == end:
         return np.asarray([start], dtype=np.int32)
 
-    best_distance: Dict[int, float] = {start: 0.0}
-    parent: Dict[int, int] = {start: -1}
+    if allowed_mask is None:
+        effective_allowed_mask = np.ones(len(mesh_index.points), dtype=bool)
+    else:
+        effective_allowed_mask = np.asarray(allowed_mask, dtype=bool).reshape(-1)
+        if effective_allowed_mask.size != len(mesh_index.points):
+            effective_allowed_mask = np.ones(len(mesh_index.points), dtype=bool)
+        else:
+            effective_allowed_mask = effective_allowed_mask.copy()
+    effective_allowed_mask[start] = True
+    effective_allowed_mask[end] = True
+
+    start_point = mesh_index.points[start]
+    end_point = mesh_index.points[end]
+    direct_distance = float(np.linalg.norm(end_point - start_point))
+    local_scale = max(_estimate_vertex_scale(mesh_index, start), _estimate_vertex_scale(mesh_index, end), 0.5)
+
+    point_distances_to_segment = _point_to_segment_distance(mesh_index.points, start_point, end_point)
+    endpoint_distance = np.minimum(
+        np.linalg.norm(mesh_index.points - start_point[None, :], axis=1),
+        np.linalg.norm(mesh_index.points - end_point[None, :], axis=1),
+    )
+
+    def _reconstruct_path(parent: Dict[int, int]) -> np.ndarray:
+        path: List[int] = [end]
+        cursor = end
+        while parent[cursor] != -1:
+            cursor = parent[cursor]
+            path.append(cursor)
+        path.reverse()
+        return np.asarray(path, dtype=np.int32)
+
+    leash_candidates = [
+        max(direct_distance * 0.25, local_scale * 4.0),
+        max(direct_distance * 0.45, local_scale * 6.0),
+        max(direct_distance * 0.70, local_scale * 8.0),
+        max(direct_distance * 1.00, local_scale * 12.0),
+    ]
+
+    for leash_radius in leash_candidates:
+        corridor_mask = (
+            (point_distances_to_segment <= leash_radius)
+            | (endpoint_distance <= leash_radius)
+        )
+        search_mask = effective_allowed_mask & corridor_mask
+        search_mask[start] = True
+        search_mask[end] = True
+
+        best_distance: Dict[int, float] = {start: 0.0}
+        parent: Dict[int, int] = {start: -1}
+        heap: List[tuple[float, int]] = [(0.0, start)]
+
+        while heap:
+            current_distance, current_vertex = heappop(heap)
+            if current_vertex == end:
+                break
+            if current_distance > best_distance.get(current_vertex, float("inf")):
+                continue
+
+            current_point = mesh_index.points[current_vertex]
+            for neighbor in mesh_index.vertex_neighbors[current_vertex]:
+                neighbor = int(neighbor)
+                if not search_mask[neighbor]:
+                    continue
+
+                edge_length = float(np.linalg.norm(mesh_index.points[neighbor] - current_point))
+                deviation_penalty = 1.0 + 1.5 * float(point_distances_to_segment[neighbor] / max(leash_radius, 1e-6))
+                new_distance = current_distance + edge_length * deviation_penalty
+                if new_distance >= best_distance.get(neighbor, float("inf")):
+                    continue
+                best_distance[neighbor] = new_distance
+                parent[neighbor] = current_vertex
+                heappush(heap, (new_distance, neighbor))
+
+        if end in parent:
+            return _reconstruct_path(parent)
+
+    best_distance = {start: 0.0}
+    parent = {start: -1}
     heap: List[tuple[float, int]] = [(0.0, start)]
 
     while heap:
@@ -265,6 +367,9 @@ def _shortest_path_vertices(
         current_point = mesh_index.points[current_vertex]
         for neighbor in mesh_index.vertex_neighbors[current_vertex]:
             neighbor = int(neighbor)
+            if not effective_allowed_mask[neighbor]:
+                continue
+
             edge_length = float(np.linalg.norm(mesh_index.points[neighbor] - current_point))
             new_distance = current_distance + edge_length
             if new_distance >= best_distance.get(neighbor, float("inf")):
@@ -273,22 +378,17 @@ def _shortest_path_vertices(
             parent[neighbor] = current_vertex
             heappush(heap, (new_distance, neighbor))
 
-    if end not in parent:
-        return np.asarray([start, end], dtype=np.int32)
+    if end in parent:
+        return _reconstruct_path(parent)
 
-    path: List[int] = [end]
-    cursor = end
-    while parent[cursor] != -1:
-        cursor = parent[cursor]
-        path.append(cursor)
-    path.reverse()
-    return np.asarray(path, dtype=np.int32)
+    return np.asarray([start, end], dtype=np.int32)
 
 
 def add_loop_fill_control_vertex(
     session: LoopFillSession,
     vertex_id: int,
     mesh_index: Optional[MeshIndex] = None,
+    allowed_mask: Optional[np.ndarray] = None,
 ) -> LoopFillSession:
     normalized_vertex = int(vertex_id)
     if session.control_vertices and int(session.control_vertices[-1]) == normalized_vertex:
@@ -305,7 +405,12 @@ def add_loop_fill_control_vertex(
     if mesh_index is None:
         segment = np.asarray([previous_vertex, normalized_vertex], dtype=np.int32)
     else:
-        segment = _shortest_path_vertices(mesh_index, previous_vertex, normalized_vertex)
+        segment = _shortest_path_vertices(
+            mesh_index,
+            previous_vertex,
+            normalized_vertex,
+            allowed_mask=allowed_mask,
+        )
 
     if not session.path_vertices:
         session.path_vertices = segment.tolist()
@@ -318,6 +423,7 @@ def add_loop_fill_control_vertex(
 def close_loop_fill_session(
     session: LoopFillSession,
     mesh_index: Optional[MeshIndex] = None,
+    allowed_mask: Optional[np.ndarray] = None,
 ) -> LoopFillSession:
     if len(session.control_vertices) < 3:
         return session
@@ -329,7 +435,12 @@ def close_loop_fill_session(
     if mesh_index is None:
         segment = np.asarray([last_vertex, first_vertex], dtype=np.int32)
     else:
-        segment = _shortest_path_vertices(mesh_index, last_vertex, first_vertex)
+        segment = _shortest_path_vertices(
+            mesh_index,
+            last_vertex,
+            first_vertex,
+            allowed_mask=allowed_mask,
+        )
 
     if not session.path_vertices:
         session.path_vertices = segment.tolist()
@@ -343,6 +454,7 @@ def preview_loop_fill_region(
     labels: np.ndarray,
     session: LoopFillSession,
     fill_seed_vertex: int,
+    allowed_mask: Optional[np.ndarray] = None,
 ) -> LoopFillPreview:
     boundary_vertices = np.asarray(session.path_vertices, dtype=np.int32)
     if not session.closed or boundary_vertices.size == 0:
@@ -359,15 +471,23 @@ def preview_loop_fill_region(
             suggested_fill_vertices=np.empty(0, dtype=np.int32),
         )
 
+    if allowed_mask is None:
+        effective_allowed_mask = np.ones(len(normalized_labels), dtype=bool)
+    else:
+        effective_allowed_mask = np.asarray(allowed_mask, dtype=bool).reshape(-1)
+        if effective_allowed_mask.size != len(normalized_labels):
+            effective_allowed_mask = np.ones(len(normalized_labels), dtype=bool)
+        else:
+            effective_allowed_mask = effective_allowed_mask.copy()
+
     boundary_set = {int(index) for index in boundary_vertices.tolist()}
-    if seed_vertex in boundary_set:
+    if seed_vertex in boundary_set or not effective_allowed_mask[seed_vertex]:
         return LoopFillPreview(
             boundary_vertices=boundary_vertices,
             suggested_fill_vertices=np.empty(0, dtype=np.int32),
         )
 
     session.fill_seed_vertex = seed_vertex
-    seed_label = int(normalized_labels[seed_vertex])
     visited = np.zeros(len(normalized_labels), dtype=bool)
     queue: Deque[int] = deque([seed_vertex])
     visited[seed_vertex] = True
@@ -375,14 +495,14 @@ def preview_loop_fill_region(
 
     while queue:
         current = queue.popleft()
-        if current not in boundary_set:
+        if current not in boundary_set and effective_allowed_mask[current]:
             fill_vertices.append(current)
 
         for neighbor in mesh_index.vertex_neighbors[current]:
             neighbor = int(neighbor)
             if visited[neighbor] or neighbor in boundary_set:
                 continue
-            if int(normalized_labels[neighbor]) != seed_label:
+            if not effective_allowed_mask[neighbor]:
                 continue
             visited[neighbor] = True
             queue.append(neighbor)

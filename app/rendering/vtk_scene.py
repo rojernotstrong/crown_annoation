@@ -39,8 +39,10 @@ class DentalVTKScene:
         self.model_actor.SetMapper(self.model_mapper)
         self.renderer.AddActor(self.model_actor)
 
-        self.point_picker = vtk.vtkPointPicker()
-        self.point_picker.SetTolerance(0.002)
+        self.cell_picker = vtk.vtkCellPicker()
+        self.cell_picker.SetTolerance(0.0005)
+        self.cell_picker.PickFromListOn()
+        self.cell_picker.AddPickList(self.model_actor)
 
         self.brush_cursor_source = vtk.vtkRegularPolygonSource()
         self.brush_cursor_source.GeneratePolygonOff()
@@ -71,6 +73,19 @@ class DentalVTKScene:
         self.loop_fill_actor.VisibilityOff()
         self.overlay_renderer.AddActor(self.loop_fill_actor)
 
+        self.selection_polydata = vtk.vtkPolyData()
+        self.selection_mapper = vtk.vtkPolyDataMapper()
+        self.selection_mapper.SetInputData(self.selection_polydata)
+        self.selection_actor = vtk.vtkActor()
+        self.selection_actor.SetMapper(self.selection_mapper)
+        self.selection_actor.GetProperty().SetColor(1.0, 1.0, 0.2)
+        self.selection_actor.GetProperty().SetOpacity(0.22)
+        self.selection_actor.GetProperty().SetEdgeColor(1.0, 1.0, 0.15)
+        self.selection_actor.GetProperty().EdgeVisibilityOn()
+        self.selection_actor.GetProperty().SetLineWidth(2.5)
+        self.selection_actor.VisibilityOff()
+        self.overlay_renderer.AddActor(self.selection_actor)
+
         self.source_polydata: Optional[vtk.vtkPolyData] = None
         self.render_polydata: Optional[vtk.vtkPolyData] = None
         self.current_case: Optional[DentalCase] = None
@@ -90,6 +105,7 @@ class DentalVTKScene:
         self._clear_text_actors()
         self.brush_cursor_actor.VisibilityOff()
         self.clear_loop_fill_overlay()
+        self.clear_selection_overlay()
         self.render()
 
     def set_case(self, dental_case: DentalCase) -> None:
@@ -98,6 +114,7 @@ class DentalVTKScene:
         self.source_polydata.DeepCopy(dental_case.polydata)
         self.refresh_visibility()
         self.clear_loop_fill_overlay()
+        self.clear_selection_overlay()
         self.renderer.ResetCamera()
         self.render()
 
@@ -246,23 +263,44 @@ class DentalVTKScene:
         if self.render_polydata is None:
             return None
 
-        picked = self.point_picker.Pick(float(display_x), float(display_y), 0.0, self.renderer)
+        picked = self.cell_picker.Pick(float(display_x), float(display_y), 0.0, self.renderer)
         if not picked:
             return None
 
-        point_id = int(self.point_picker.GetPointId())
-        return point_id if point_id >= 0 else None
+        cell_id = int(self.cell_picker.GetCellId())
+        if cell_id < 0:
+            return None
+
+        picked_position = np.asarray(self.cell_picker.GetPickPosition(), dtype=np.float64)
+        cell = self.render_polydata.GetCell(cell_id)
+        if cell is None:
+            return None
+
+        point_ids = cell.GetPointIds()
+        if point_ids is None or point_ids.GetNumberOfIds() == 0:
+            return None
+
+        candidate_ids = np.asarray(
+            [int(point_ids.GetId(i)) for i in range(point_ids.GetNumberOfIds())],
+            dtype=np.int32,
+        )
+        if candidate_ids.size == 0:
+            return None
+
+        candidate_points = np.asarray([self.render_polydata.GetPoint(int(i)) for i in candidate_ids], dtype=np.float64)
+        distances = np.linalg.norm(candidate_points - picked_position, axis=1)
+        nearest_index = int(np.argmin(distances))
+        return int(candidate_ids[nearest_index])
 
     def get_picked_world_position(self) -> Optional[np.ndarray]:
-        point_id = self.point_picker.GetPointId()
-        if point_id < 0 or self.render_polydata is None:
+        if self.render_polydata is None:
             return None
 
-        points = self.render_polydata.GetPoints()
-        if points is None:
+        cell_id = int(self.cell_picker.GetCellId())
+        if cell_id < 0:
             return None
 
-        return np.asarray(points.GetPoint(point_id), dtype=np.float64)
+        return np.asarray(self.cell_picker.GetPickPosition(), dtype=np.float64)
 
     def update_brush_cursor(
         self,
@@ -300,6 +338,55 @@ class DentalVTKScene:
         self.brush_cursor_source.SetRadius(display_radius)
         self.brush_cursor_source.Update()
         self.brush_cursor_actor.VisibilityOn()
+
+    def update_selection_overlay(self, vertex_indices: np.ndarray) -> None:
+        if self.current_case is None:
+            self.clear_selection_overlay()
+            return
+
+        indices = np.asarray(vertex_indices, dtype=np.int32)
+        if indices.size == 0:
+            self.clear_selection_overlay()
+            return
+
+        selection_set = {int(index) for index in indices.tolist()}
+        faces = np.asarray(self.current_case.faces, dtype=np.int32)
+        selected_faces = []
+        for face in faces:
+            if all(int(vertex_index) in selection_set for vertex_index in face):
+                selected_faces.append([int(face[0]), int(face[1]), int(face[2])])
+
+        if not selected_faces:
+            self.clear_selection_overlay()
+            return
+
+        selected_faces_array = np.asarray(selected_faces, dtype=np.int32)
+        used_vertices = np.unique(selected_faces_array.ravel())
+        remap = {int(old_index): new_index for new_index, old_index in enumerate(used_vertices.tolist())}
+        remapped_faces = np.vectorize(lambda value: remap[int(value)], otypes=[np.int32])(selected_faces_array)
+        compact_points = self.current_case.points[used_vertices]
+
+        vtk_points = vtk.vtkPoints()
+        vtk_points.SetData(numpy_to_vtk(np.asarray(compact_points, dtype=np.float64), deep=True))
+        polydata = vtk.vtkPolyData()
+        polydata.SetPoints(vtk_points)
+
+        cell_buffer = np.empty((len(remapped_faces), 4), dtype=np.int64)
+        cell_buffer[:, 0] = 3
+        cell_buffer[:, 1:] = remapped_faces
+        vtk_cells = vtk.vtkCellArray()
+        vtk_cells.SetCells(len(remapped_faces), numpy_to_vtkIdTypeArray(cell_buffer.ravel(), deep=True))
+        polydata.SetPolys(vtk_cells)
+
+        self.selection_polydata = polydata
+        self.selection_mapper.SetInputData(self.selection_polydata)
+        self.selection_actor.VisibilityOn()
+        self.render()
+
+    def clear_selection_overlay(self) -> None:
+        self.selection_polydata = vtk.vtkPolyData()
+        self.selection_mapper.SetInputData(self.selection_polydata)
+        self.selection_actor.VisibilityOff()
 
     def update_loop_fill_overlay(self, path_points: np.ndarray) -> None:
         normalized_points = np.asarray(path_points, dtype=np.float64)
