@@ -71,6 +71,7 @@ class MainWindow(QMainWindow):
         self.magic_wand_selection: Optional[MagicWandSelection] = None
         self.loop_fill_mode: bool = False
         self.loop_fill_session = LoopFillSession()
+        self._last_hover_state: tuple[Optional[int], str, float] | None = None
 
         self.setWindowTitle(APP_NAME)
         self.resize(1600, 980)
@@ -314,13 +315,13 @@ class MainWindow(QMainWindow):
         if watched is self.scene.widget:
             interactor = self.scene.widget.GetRenderWindow().GetInteractor()
             if event.type() == QEvent.MouseMove:
+                if self.is_brush_stroking:
+                    self._apply_brush_at_event(event)
+                    return True
                 self._handle_scene_mouse_move(event)
                 if self._f2_right_drag_rotating:
                     interactor.SetEventInformationFlipY(int(event.pos().x()), int(event.pos().y()), 0, 0, "0", 0, None)
                     interactor.InvokeEvent("MouseMoveEvent")
-                    return True
-                if self.is_brush_stroking:
-                    self._apply_brush_at_event(event)
                     return True
             elif event.type() == QEvent.Leave:
                 if self.is_brush_stroking:
@@ -367,14 +368,31 @@ class MainWindow(QMainWindow):
 
     def _handle_scene_mouse_move(self, event: QEvent) -> None:
         if self.current_case is None or self.current_mesh_index is None:
-            self.scene.update_brush_cursor((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), self.current_brush_radius, visible=False)
-            self.scene.render()
+            if self._last_hover_state is not None:
+                self.scene.update_brush_cursor((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), self.current_brush_radius, visible=False)
+                self.scene.render()
+                self._last_hover_state = None
+            return
+
+        if event.buttons() and not self.is_brush_stroking:
             return
 
         display_x = int(event.pos().x())
         display_y = int(self.scene.widget.height() - event.pos().y())
         vertex_id = self.scene.pick_vertex(display_x, display_y)
         self.current_case.set_hovered_vertex(vertex_id)
+
+        is_eyedropper_hover = bool(event.modifiers() & Qt.AltModifier)
+        cursor_mode = "eyedropper" if is_eyedropper_hover else "brush"
+        hover_state = (
+            None if vertex_id is None else int(vertex_id),
+            cursor_mode,
+            round(float(self.current_brush_radius), 4),
+        )
+        if self._last_hover_state == hover_state:
+            return
+
+        self._last_hover_state = hover_state
 
         if vertex_id is None:
             self.scene.update_brush_cursor((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), self.current_brush_radius, visible=False)
@@ -384,8 +402,6 @@ class MainWindow(QMainWindow):
 
         center = self.current_mesh_index.points[vertex_id]
         normal = self.current_mesh_index.vertex_normals[vertex_id]
-        is_eyedropper_hover = bool(event.modifiers() & Qt.AltModifier)
-        cursor_mode = "eyedropper" if is_eyedropper_hover else "brush"
         self.scene.update_brush_cursor(center, normal, self.current_brush_radius, visible=True, mode=cursor_mode)
 
         if is_eyedropper_hover:
@@ -779,6 +795,10 @@ class MainWindow(QMainWindow):
         brush_vertices = self._collect_brush_vertices(vertex_id)
         if brush_vertices.size == 0:
             return False
+
+        center = self.current_mesh_index.points[vertex_id]
+        normal = self.current_mesh_index.vertex_normals[vertex_id]
+        self.scene.update_brush_cursor(center, normal, self.current_brush_radius, visible=True, mode="brush")
 
         if self.local_smooth_mode:
             return self._apply_local_smooth_vertices(brush_vertices)

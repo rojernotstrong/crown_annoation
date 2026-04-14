@@ -4,6 +4,7 @@ from typing import List, Optional
 
 import numpy as np
 import vtkmodules.all as vtk
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QWidget
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
@@ -16,6 +17,8 @@ class DentalVTKScene:
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         self.widget = QVTKRenderWindowInteractor(parent)
         self.render_window = self.widget.GetRenderWindow()
+        self.render_window.SetMultiSamples(0)
+        self.render_window.SetDesiredUpdateRate(120.0)
 
         self.renderer = vtk.vtkRenderer()
         self.renderer.SetBackground(0.15, 0.15, 0.15)
@@ -35,6 +38,7 @@ class DentalVTKScene:
         interactor.SetInteractorStyle(vtk.vtkInteractorStyleTrackballCamera())
 
         self.model_mapper = vtk.vtkPolyDataMapper()
+        self.model_mapper.StaticOn()
         self.model_actor = vtk.vtkActor()
         self.model_actor.SetMapper(self.model_mapper)
         self.renderer.AddActor(self.model_actor)
@@ -92,6 +96,7 @@ class DentalVTKScene:
         self.color_array: Optional[vtk.vtkUnsignedCharArray] = None
         self.text_actors: List[vtk.vtkProp3D] = []
         self.labels_always_on_top: bool = True
+        self._render_pending: bool = False
 
         self.widget.Initialize()
         self.widget.Start()
@@ -119,23 +124,39 @@ class DentalVTKScene:
         self.render()
 
     def render(self) -> None:
+        if self._render_pending:
+            return
+        self._render_pending = True
+        QTimer.singleShot(0, self._flush_render)
+
+    def _flush_render(self) -> None:
+        self._render_pending = False
         self.render_window.Render()
+
+    def _build_color_lut(self) -> np.ndarray:
+        lut = np.zeros((100, 3), dtype=np.uint8)
+        for label in range(100):
+            lut[label] = np.asarray(get_color_by_label(label), dtype=np.uint8)
+        return lut
 
     def apply_full_label_colors(self, labels: np.ndarray) -> None:
         if self.render_polydata is None:
             return
 
         point_count = self.render_polydata.GetNumberOfPoints()
-        self.color_array = vtk.vtkUnsignedCharArray()
+        normalized_labels = np.asarray(labels, dtype=np.int32)
+        padded_labels = np.zeros(point_count, dtype=np.int32)
+        copy_count = min(point_count, len(normalized_labels))
+        if copy_count > 0:
+            padded_labels[:copy_count] = normalized_labels[:copy_count]
+
+        lut = self._build_color_lut()
+        clipped_labels = np.clip(padded_labels, 0, len(lut) - 1)
+        colors = np.ascontiguousarray(lut[clipped_labels], dtype=np.uint8)
+
+        self.color_array = numpy_to_vtk(colors, deep=True, array_type=vtk.VTK_UNSIGNED_CHAR)
         self.color_array.SetNumberOfComponents(3)
         self.color_array.SetName("VertexColors")
-        self.color_array.SetNumberOfTuples(point_count)
-
-        normalized_labels = np.asarray(labels, dtype=np.int32)
-        for point_index in range(point_count):
-            label = int(normalized_labels[point_index]) if point_index < len(normalized_labels) else 0
-            self.color_array.SetTuple3(point_index, *get_color_by_label(label))
-
         self.render_polydata.GetPointData().SetScalars(self.color_array)
         self.render_polydata.Modified()
 
@@ -145,12 +166,20 @@ class DentalVTKScene:
 
         normalized_labels = np.asarray(labels, dtype=np.int32)
         changed_indices = np.asarray(vertex_indices, dtype=np.int32)
-        for vertex_index in changed_indices:
-            index = int(vertex_index)
-            if index < 0 or index >= len(normalized_labels):
-                continue
-            self.color_array.SetTuple3(index, *get_color_by_label(int(normalized_labels[index])))
+        if changed_indices.size == 0:
+            return
 
+        valid_mask = (changed_indices >= 0) & (changed_indices < len(normalized_labels))
+        valid_indices = changed_indices[valid_mask]
+        if valid_indices.size == 0:
+            return
+
+        lut = self._build_color_lut()
+        clipped_labels = np.clip(normalized_labels[valid_indices], 0, len(lut) - 1)
+        updated_colors = np.ascontiguousarray(lut[clipped_labels], dtype=np.uint8)
+
+        color_buffer = vtk_to_numpy(self.color_array).reshape(-1, 3)
+        color_buffer[valid_indices] = updated_colors
         self.color_array.Modified()
         self.render_polydata.Modified()
 
